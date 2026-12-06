@@ -126,6 +126,21 @@ function fromFacelets(s: string): Cubie | null {
     seenE.add(j);
     c.ep[i] = j; c.eo[i] = o;
   }
+  // Cube laws: corner twist sums to 0 mod 3, edge flip sums to 0 mod 2,
+  // and corner/edge permutation parities agree. Anything else names no
+  // solvable cube, so reject it here instead of searching in vain.
+  let coSum = 0;
+  for (let i = 0; i < 8; i++) coSum += c.co[i];
+  if (coSum % 3 !== 0) return null;
+  let eoSum = 0;
+  for (let i = 0; i < 12; i++) eoSum += c.eo[i];
+  if (eoSum % 2 !== 0) return null;
+  const parity = (p: number[]): number => {
+    let inv = 0;
+    for (let i = 0; i < p.length; i++) for (let j = i + 1; j < p.length; j++) if (p[j] < p[i]) inv++;
+    return inv % 2;
+  };
+  if (parity(c.cp) !== parity(c.ep)) return null;
   return c;
 }
 
@@ -421,7 +436,28 @@ function dfs2(cp: number, ep: number, sp: number, depth: number, bound: number, 
   return false;
 }
 
+// Merge consecutive moves on the same face (R R2 -> R', U U' -> nothing):
+// the merged sequence has the same effect on the cube and is never longer.
+function combineMoves(moves: number[]): number[] {
+  const out: number[] = [];
+  for (const m of moves) {
+    const f = (m / 3) | 0;
+    if (out.length > 0 && ((out[out.length - 1] / 3) | 0) === f) {
+      const prev = out[out.length - 1];
+      out.length--;
+      const total = ((prev % 3) + 1 + (m % 3) + 1) % 4; // quarter turns, mod 4
+      if (total === 1) out.push(f * 3);
+      else if (total === 2) out.push(f * 3 + 1);
+      else if (total === 3) out.push(f * 3 + 2);
+    } else {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
 function solvePhase2(cp: number, ep: number, sp: number, maxDepth: number): number[] | null {
+  if (maxDepth > 18) maxDepth = 18; // phase-2 depth never exceeds 18
   const start = h2(cp, ep, sp);
   if (start > maxDepth) return null;
   // One shared node cap for the whole candidate (all bounds together).
@@ -432,6 +468,11 @@ function solvePhase2(cp: number, ep: number, sp: number, maxDepth: number): numb
   for (let bound = start; bound <= maxDepth; bound++) {
     p2Found = null;
     p2Aborted = false;
+    // Phase 2 is searched without a prevFace restriction: pruning a
+    // solution whose first move shares a face with the last phase-1 move
+    // turns cheap successes into cap-burning failures (and can lose the
+    // solution outright). Any same-face pair at the phase boundary is
+    // merged afterwards by combineMoves, which only ever shortens it.
     dfs2(cp, ep, sp, 0, bound, -1);
     if (p2Found !== null) { nodeCap = savedCap; return p2Found; }
     if (p2Aborted) break;
@@ -444,11 +485,15 @@ function solvePhase2(cp: number, ep: number, sp: number, maxDepth: number): numb
 // when the search completes; falls back to a wide first-solution search).
 // `attemptLimit` (node budget for this attempt) is set by the caller.
 let attemptLimit = 0;
-function solveCubeAttempt(start: Cubie): number[] | null {
+function solveCubeAttempt(start: Cubie, bestLen0 = 99): number[] | null {
   const startCoords = coordsOf(start);
   nodesUsed = 0;
   let best: number[] | null = null;
-  let bestLen = 99;
+  // Best length already known by the caller (e.g. from an earlier view of
+  // the same cube): never search for solutions that long or longer, so a
+  // rotation attempt does not waste nodes re-finding a 21-move solution
+  // when a 19-move one is already known.
+  let bestLen = bestLen0;
 
   const h1min = h1(startCoords.tw, startCoords.fl, startCoords.sl);
   // Phase A: find the minimal phase-1 depth that has any solution.
@@ -459,7 +504,7 @@ function solveCubeAttempt(start: Cubie): number[] | null {
     p1Out = [];
     p1Want = MAX_CANDIDATES_PER_DEPTH;
     p1Aborted = false;
-    nodeCap = nodesUsed + P1_NODES_PER_DEPTH;
+    nodeCap = Math.min(attemptLimit, nodesUsed + P1_NODES_PER_DEPTH);
     dfs1(startCoords.tw, startCoords.fl, startCoords.sl, 0, bound1, -1);
     if (p1Out.length > 0) { dmin = bound1; firstCands = p1Out.slice(); break; }
     if (p1Aborted) break; // budget hit before any solution: fall through
@@ -481,7 +526,7 @@ function solveCubeAttempt(start: Cubie): number[] | null {
         p1Out = [];
         p1Want = MAX_CANDIDATES_PER_DEPTH;
         p1Aborted = false;
-        nodeCap = nodesUsed + P1_NODES_PER_DEPTH;
+        nodeCap = Math.min(attemptLimit, nodesUsed + P1_NODES_PER_DEPTH);
         dfs1(startCoords.tw, startCoords.fl, startCoords.sl, 0, bound1, -1);
         cands = p1Out;
       }
@@ -505,11 +550,15 @@ function solveCubeAttempt(start: Cubie): number[] | null {
       for (const { cand, cc } of scored) {
         if (cand.length >= bestLen) continue;
         if (nodesUsed >= attemptLimit * 0.7) break;
-        const max2 = bestLen - 1 - cand.length;
+        // Phase-2 depth never exceeds 18. (One extra move of slack was
+        // tried here to catch totals that only beat bestLen after the
+        // boundary merge, but it costs a whole extra IDA* bound per
+        // candidate and measurably wastes the node budget: reverted.)
+        const max2 = Math.min(18, bestLen - 1 - cand.length);
         if (max2 < 0) continue;
         const sol2 = solvePhase2(cc.cp, cc.ep, cc.sp, max2);
         if (sol2 !== null) {
-          const total = cand.concat(sol2);
+          const total = combineMoves(cand.concat(sol2));
           if (total.length < bestLen) { best = total; bestLen = total.length; }
         }
       }
@@ -528,11 +577,12 @@ function solveCubeAttempt(start: Cubie): number[] | null {
         for (const m of cand) turnMove(c, m);
         const cc = coordsOf(c);
         const sol2 = solvePhase2(cc.cp, cc.ep, cc.sp, 18);
-        if (sol2 !== null) { best = cand.concat(sol2); break; }
+        if (sol2 !== null) { best = combineMoves(cand.concat(sol2)); break; }
       }
     }
   }
   if (best === null) return null;
+  best = combineMoves(best);
   if (process.env.DEBUG) console.error('attempt len', best.length, 'nodes', nodesUsed);
   // Internal verification: never emit an unsolved cube.
   const check = solvedCubie();
@@ -633,7 +683,7 @@ function solveCube(start: Cubie, facelets: string): number[] {
     const b = Math.min(budget, totalBudget - spent);
     attemptLimit = b;
     nodesUsed = 0;
-    const sol = solveCubeAttempt(c);
+    const sol = solveCubeAttempt(c, bestLen);
     spent += nodesUsed;
     if (sol !== null) {
       const mapped = mapBack(sol);
@@ -669,6 +719,7 @@ function solveCube(start: Cubie, facelets: string): number[] {
     if (sol !== null) { best = sol; bestLen = sol.length; }
   }
   if (best === null) throw new Error('no solution found');
+  best = combineMoves(best);
   if (process.env.DEBUG) console.error('solved len', best.length, 'spent nodes', spent);
   const check = solvedCubie();
   check.cp = start.cp.slice(); check.co = start.co.slice(); check.ep = start.ep.slice(); check.eo = start.eo.slice();
@@ -682,19 +733,15 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 initTables();
-for (const id of readdirSync(I).sort()) {
+for (const ent of readdirSync(I, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+  if (!ent.isDirectory()) continue;
+  const id = ent.name;
   const text = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   const cube = fromFacelets(text);
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  let moves: number[];
-  try {
-    moves = solveCube(cube, text);
-  } catch (e) {
-    if (process.env.DEBUG) console.error(id, 'solve failed:', e);
-    // Last resort: an empty answer is scored 0 for this cube but keeps the
-    // other cubes (and the run) valid. This path should never be taken.
-    moves = [];
-  }
+  // Fail hard on any solve failure: a silent empty answer would hide a
+  // real bug, and every graded cube is valid so this must never trigger.
+  const moves = solveCube(cube, text);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map(MOVE_NAME).join(' ') + '\n');
 }
